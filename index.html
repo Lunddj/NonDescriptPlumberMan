@@ -1,0 +1,402 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Cap & Mushrooms — Platformer</title>
+<style>
+  html,body{height:100%;margin:0;background:#0d0f1a;font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial}
+  #wrap{display:grid;place-items:center;height:100%}
+  canvas{background:linear-gradient(#8fd3ff,#d1efff 40%,#b4e0ff 60%,#9ad18b 60%,#88c07c 100%);border-radius:16px;box-shadow:0 20px 50px rgba(0,0,0,.35);touch-action:none}
+  .overlay{position:absolute;inset:0;display:grid;place-items:center;font-weight:700;color:#0b2b40;text-align:center}
+  .card{background:rgba(255,255,255,.9);border-radius:16px;padding:18px 22px;box-shadow:0 10px 30px rgba(0,0,0,.2);max-width:560px}
+  .kbd{display:inline-block;background:#0b2b40;color:#fff;padding:2px 6px;border-radius:6px;font-weight:800}
+  .hide{display:none}
+</style></head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540" aria-label="Cap & Mushrooms Game"></canvas>
+  <div class="overlay" id="overlay">
+    <div class="card">
+      <div style="font-size:28px;margin-bottom:6px">Cap & Mushrooms</div>
+      <div style="font-size:15px;line-height:1.6">Move <span class=kbd>←</span>/<span class=kbd>→</span>, jump <span class=kbd>Space</span>/<span class=kbd>W</span>/<span class=kbd>↑</span>, pause <span class=kbd>P</span>. Press <span class=kbd>Space</span> to start.</div>
+      <div style="font-size:13px;opacity:.85;margin-top:8px">Crates & <span style=color:#c88f00>! blocks</span> (only in floating sets). Jump on enemies to squish. Reach the <span style=color:#f5c400>star</span>.</div>
+    </div>
+  </div>
+</div>
+<script>
+(()=>{
+  // ===== Canvas =====
+  const C=document.getElementById('game'), X=C.getContext('2d');
+  const DPR=Math.min(2,window.devicePixelRatio||1);
+  function fit(){const w=960,h=540;C.style.width=w+'px';C.style.height=h+'px';C.width=w*DPR;C.height=h*DPR;X.setTransform(DPR,0,0,DPR,0,0);} fit(); addEventListener('resize',fit);
+
+  // ===== World =====
+  const W=960,H=540, GROUND_H=68, GROUND_Y=H-GROUND_H;
+  let state='ready', cameraX=0, coins=0; const INPUT={left:false,right:false,jump:false};
+  const level={length:5200, star:{x:5000,y:GROUND_Y-140,r:18}};
+
+  // ===== Player =====
+  const player={x:120,y:GROUND_Y-40,w:28,h:40,vx:0,vy:0,grounded:false,maxSpeed:5,accel:.7,friction:.8,jumpStrength:15.5,walkT:0,prevY:GROUND_Y-40,wasFalling:false};
+
+  // ===== Entities =====
+  const platforms=[], mushrooms=[], turtles=[], pops=[], coinsF=[], pits=[], occ=[], clouds=[], hills=[], trees=[];
+  const MIN_PIT=60, MAX_PIT=120;
+
+  // ===== Utils =====
+  const rand=(a,b)=>a+Math.random()*(b-a), ri=(a,b)=>Math.floor(rand(a,b+1)), clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const AABB=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
+  const hasGroundX=x=>!pits.some(p=>x>=p.x&&x<=p.x+p.w);
+  const reserve=r=>occ.push({x:r.x,y:r.y,w:r.w,h:r.h});
+
+  // ===== Input =====
+  addEventListener('keydown',e=>{if([" ","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.key))e.preventDefault();if(e.repeat)return;const k=e.key.toLowerCase();
+    if(e.key==='arrowleft'||k==='a')INPUT.left=true; if(e.key==='arrowright'||k==='d')INPUT.right=true; if(e.key===' '||e.key==='arrowup'||k==='w')INPUT.jump=true;
+    if(state==='ready'&&(e.key===' '||e.key==='ArrowUp')) start(); else if((state==='gameover'||state==='win')&&(k==='r'||e.key===' ')) reset(); else if(k==='p') pauseToggle();
+  });
+  addEventListener('keyup',e=>{const k=e.key.toLowerCase(); if(e.key==='arrowleft'||k==='a')INPUT.left=false; if(e.key==='arrowright'||k==='d')INPUT.right=false; if(e.key===' '||e.key==='arrowup'||k==='w')INPUT.jump=false;});
+  // touch
+  let touch=false, tX=0; C.addEventListener('pointerdown',e=>{touch=true;tX=e.clientX;if(state==='ready')start(); else if(state==='gameover'||state==='win')reset(); else INPUT.jump=true;});
+  C.addEventListener('pointerup',()=>{touch=false;INPUT.left=INPUT.right=INPUT.jump=false;}); C.addEventListener('pointermove',e=>{if(!touch)return;const dx=e.clientX-tX;INPUT.left=dx<-20;INPUT.right=dx>20;});
+
+  // ===== Overlay =====
+  const overlay=document.getElementById('overlay');
+  function start(){overlay.classList.add('hide'); state='playing'; last=performance.now();}
+  function pauseToggle(){if(state==='playing')state='paused'; else if(state==='paused'){state='playing'; last=performance.now();}}
+  function reset(){state='playing';cameraX=0;Object.assign(player,{x:120,y:GROUND_Y-40,vx:0,vy:0,grounded:false,walkT:0}); mushrooms.length=turtles.length=platforms.length=pits.length=coinsF.length=pops.length=occ.length=clouds.length=hills.length=trees.length=0; coins=0; genLevel(); overlay.classList.add('hide');}
+
+  // ===== Coins =====
+  const canCoin=(x,y,r)=>x-r>=0&&x+r<=level.length&&y-r>=0&&y+r<=GROUND_Y-2&&!occ.some(o=>AABB({x:x-r,y:y-r,w:r*2,h:r*2},o));
+  function addCoin(x,y,r=8){ if(canCoin(x,y,r)) coinsF.push({x,y,r,spin:Math.random()*Math.PI*2}); }
+  function coinBurst(rects,isGround){ if(!rects||!rects.length)return; const n=ri(1,3); const x0=Math.min(...rects.map(r=>r.x)), x1=Math.max(...rects.map(r=>r.x+r.w)), top=Math.min(...rects.map(r=>r.y)); const by=clamp(top-ri(22,36),8,GROUND_Y-10); const gap=20; let xs=Math.floor((x0+x1)/2-(n-1)*gap/2); for(let i=0;i<n;i++) addCoin(xs+i*gap,by,8); if(!isGround&&Math.random()<.25) addCoin(x1+ri(18,28),by-ri(0,8),8); }
+
+  // ===== Blocks =====
+  function addCrate(x,yB){const s=40; platforms.push({x,y:yB-s,w:s,h:s,type:'crate'}); reserve({x,y:yB-s,w:s,h:s});}
+  function addQ(x,yB){const s=40; platforms.push({x,y:yB-s,w:s,h:s,type:'q',spent:false,by:0,bvy:0,bouncing:false}); reserve({x,y:yB-s,w:s,h:s});}
+  function canPlace(rects){for(const r of rects){ if(r.x<0||r.x+r.w>level.length||r.y<0||r.y+r.h>GROUND_Y)return false; if(occ.some(o=>AABB({x:r.x-6,y:r.y-6,w:r.w+12,h:r.h+12},o)))return false; if(r.y+r.h===GROUND_Y){const l=r.x+2,rt=r.x+r.w-2,md=r.x+r.w/2; if(!hasGroundX(l)||!hasGroundX(rt)||!hasGroundX(md))return false;} } return true; }
+  function tryPlace(rects,baseX){let dx=0,tries=0;while(tries++<40){const s=rects.map(r=>({ ...r, x:r.x+baseX+dx })); if(canPlace(s))return s; dx+=14;} return null;}
+  function crateRow(n,baseX,yTop,allowQ){const s=40; const rects=Array.from({length:n},(_,i)=>({x:i*s,y:yTop,w:s,h:s})); const placed=tryPlace(rects,baseX); if(!placed)return null; if(allowQ){ if(n===3){const idx=ri(0,2); placed.forEach((r,i)=> i===idx?addQ(r.x,r.y+r.h):addCrate(r.x,r.y+r.h));} else if(n===1){const r=placed[0]; (Math.random()<.45?addQ:addCrate)(r.x,r.y+r.h);} else placed.forEach(r=>addCrate(r.x,r.y+r.h)); } else placed.forEach(r=>addCrate(r.x,r.y+r.h)); coinBurst(placed,yTop===GROUND_Y-40); const right=Math.max(...placed.map(r=>r.x+r.w)); return {nextX:right,yTop,rects:placed}; }
+  function stepsPyr(baseX){const s=40,g=GROUND_Y-s; const rects=[{x:0,y:g,w:s,h:s},{x:s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},{x:.5*s,y:g-s,w:s,h:s},{x:1.5*s,y:g-s,w:s,h:s},{x:1*s,y:g-2*s,w:s,h:s}]; const p=tryPlace(rects,baseX); if(!p)return null; p.forEach(r=>addCrate(r.x,r.y+r.h)); coinBurst(p,true); const r=Math.max(...p.map(r=>r.x+r.w)), top=Math.min(...p.map(r=>r.y)); return {nextX:r,topY:top,rects:p}; }
+  function stepsAlign(baseX,side){const s=40,g=GROUND_Y-s; let rects; if(side==='right') rects=[{x:0,y:g,w:s,h:s},{x:s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},{x:1*s,y:g-s,w:s,h:s},{x:2*s,y:g-s,w:s,h:s},{x:2*s,y:g-2*s,w:s,h:s}]; else rects=[{x:0,y:g,w:s,h:s},{x:s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},{x:0,y:g-s,w:s,h:s},{x:1*s,y:g-s,w:s,h:s},{x:0,y:g-2*s,w:s,h:s}]; const p=tryPlace(rects,baseX); if(!p)return null; p.forEach(r=>addCrate(r.x,r.y+r.h)); coinBurst(p,true); const r=Math.max(...p.map(r=>r.x+r.w)), top=Math.min(...p.map(r=>r.y)); return {nextX:r,topY:top,rects:p}; }
+
+  // ===== Scenery & pits =====
+  function genPits(){pits.length=0; let x=600; const startSafe=380,endSafe=420; while(x<level.length-endSafe-MIN_PIT){ if(Math.random()<.25){ const w=ri(MIN_PIT,MAX_PIT); if(x>startSafe&&x+w<level.length-endSafe){ pits.push({x,w}); x+=w+ri(240,420); continue; } } x+=ri(180,320);} pits.sort((a,b)=>a.x-b.x);} 
+  function genClouds(){clouds.length=0; let x=-200; while(x<level.length+400){ clouds.push({x,y:ri(30,170),w:ri(60,140),h:ri(20,40),k:rand(.15,.35)}); x+=ri(280,520);} }
+  function genHills(){hills.length=0; let x=-260; while(x<level.length+520){ hills.push({x:x+ri(-40,40),w:ri(140,260),h:ri(70,150),k:rand(.35,.6),round:ri(12,24),t:ri(0,20)}); x+=ri(380,720);} }
+  function genTrees(){trees.length=0; let x=-120; while(x<level.length+360){ trees.push({x:x+ri(-20,20),h:ri(42,76),k:rand(.55,.8),tw:ri(8,12)}); x+=ri(260,420);} }
+
+  // ===== Enemies =====
+  function addMushroom(px){const h=ri(player.h-2,player.h+2), w=Math.floor(h*.85), y=GROUND_Y-h; let x=clamp(px,0,level.length-w); const free=r=>r.x>=0&&r.x+r.w<=level.length&&hasGroundX(r.x+2)&&hasGroundX(r.x+r.w-2)&&!occ.some(o=>AABB(r,o)); let r={x,y,w,h}; if(!free(r)){let off=0,f=false,tries=0; while(tries++<300){off+=20;const L={x:x-off,y,w,h},R={x:x+off,y,w,h}; if(L.x>=0&&free(L)){r=L;f=true;break;} if(R.x<=level.length-w&&free(R)){r=R;f=true;break;}} if(!f)return;} const range=ri(40,90),dir=Math.random()<.5?-1:1,vx=dir*rand(.4,.9); mushrooms.push({x:r.x,y:r.y,w,h,vx,dir,rangeL:r.x-range,rangeR:r.x+range,walkT:rand(0,Math.PI*2),dead:false,flatten:0}); }
+  function addTurtle(px){const h=ri(player.h-2,player.h+2), w=Math.floor(h*.9), y=GROUND_Y-h; let x=clamp(px,0,level.length-w); const free=r=>r.x>=0&&r.x+r.w<=level.length&&hasGroundX(r.x+2)&&hasGroundX(r.x+r.w-2)&&!occ.some(o=>AABB(r,o)); let r={x,y,w,h}; if(!free(r)){let off=0,f=false,tries=0; while(tries++<300){off+=20;const L={x:x-off,y,w,h},R={x:x+off,y,w,h}; if(L.x>=0&&free(L)){r=L;f=true;break;} if(R.x<=level.length-w&&free(R)){r=R;f=true;break;}} if(!f)return;} const range=ri(40,90),dir=Math.random()<.5?-1:1,vx=dir*rand(.35,.85); turtles.push({x:r.x,y:r.y,w,h,vx,dir,rangeL:r.x-range,rangeR:r.x+range,walkT:rand(0,Math.PI*2),dead:false,flatten:0}); }
+
+  // ===== Level generation =====
+  function genLevel(){platforms.length=mushrooms.length=turtles.length=pits.length=coinsF.length=pops.length=occ.length=clouds.length=hills.length=trees.length=0; genPits(); genClouds(); genHills(); genTrees(); const start=crateRow(3,160,GROUND_Y-40,false); if(start&&Math.random()<.5) addMushroom(start.nextX+60); if(start&&Math.random()<.35) addTurtle(start.nextX+120); let cur=(start?start.nextX:260)+140, nextStep=cur+ri(600,900), steps=0, f3=0, f1=0; while(cur<level.length-420){ if(cur>=nextStep){ const which=Math.random(); const placed=(which<.34)?stepsPyr(cur):(which<.67?stepsAlign(cur,'left'):stepsAlign(cur,'right')); if(placed){ cur=placed.nextX+ri(120,220); steps++; if(Math.random()<.6) addMushroom(cur-ri(160,220)); if(Math.random()<.45) addTurtle(cur-ri(120,200)); nextStep+=ri(700,1100); continue; } else nextStep+=200; }
+    const roll=Math.random(); if(roll<.55){ const ground=Math.random()<.30; const y=ground?GROUND_Y-40:clamp(ri(GROUND_Y-220,GROUND_Y-140),0,GROUND_Y-40); const p=crateRow(3,cur,y,!ground); if(p){ cur=p.nextX+ri(140,240); if(!ground)f3++; if(ground&&Math.random()<.5) addMushroom(p.nextX-ri(120,180)); if(ground&&Math.random()<.35) addTurtle(p.nextX-ri(100,160)); continue; } }
+    { const ground=Math.random()<.45; const y=ground?GROUND_Y-40:clamp(ri(GROUND_Y-220,GROUND_Y-160),0,GROUND_Y-40); const p=crateRow(1,cur,y,!ground); if(p){ cur=p.nextX+ri(120,220); if(!ground)f1++; if(ground&&Math.random()<.4) addMushroom(p.nextX+ri(20,120)); if(ground&&Math.random()<.35) addTurtle(p.nextX+ri(20,120)); continue; } }
+    cur+=160; }
+    if(steps===0){ stepsAlign(level.length-520,Math.random()<.5?'left':'right')||stepsPyr(level.length-520); }
+    if((f3+f1)===0){ const y=clamp(ri(GROUND_Y-220,GROUND_Y-160),0,GROUND_Y-40); crateRow(3,Math.max(380,(start?start.nextX+200:400)),y,true); }
+    const endAlign=Math.random()<.5?'left':'right'; const endSteps=stepsAlign(level.length-420,endAlign)||stepsPyr(level.length-420); const topY=endSteps?endSteps.topY:(GROUND_Y-40); level.star.x=clamp(level.length-140,40+level.star.r,level.length-level.star.r); let sy=clamp(topY-22,40,GROUND_Y-40); const starBB=()=>({x:level.star.x-level.star.r,y:sy-level.star.r,w:level.star.r*2,h:level.star.r*2}); let g=0; while(g++<20){ let hit=false; for(const o of occ){ if(AABB(starBB(),o)){ hit=true; sy=o.y-level.star.r-2; break; } } if(!hit)break; } level.star.y=clamp(sy,40,GROUND_Y-40); if(Math.random()<.6) addMushroom(level.star.x-240); if(Math.random()<.5) addTurtle(level.star.x-300);
+  }
+
+  // ===== Physics =====
+  function sweepX(e){ e.x+=e.vx; let hit=false; for(const s of platforms){ if(!AABB({x:e.x,y:e.y,w:e.w,h:e.h},s))continue; if(e.vx>0){e.x=s.x-e.w;hit=true;} else if(e.vx<0){e.x=s.x+s.w;hit=true;} } if(hit)e.vx=0; }
+  function sweepY(e,isP){ e.y+=e.vy; let hit=false,land=false; for(const s of platforms){ if(!AABB({x:e.x,y:e.y,w:e.w,h:e.h},s))continue; if(e.vy>0){e.y=s.y-e.h;hit=true;land=true;} else if(e.vy<0){ e.y=s.y+s.h;hit=true; if(isP&&s.type==='q'){ if(!s.spent){s.spent=true;coins++; pops.push({x:s.x+s.w/2,y:s.y-6,life:36});} if(!s.bouncing){s.bouncing=true;s.bvy=-3.2;} } } } if(hit)e.vy=0; return land; }
+
+  // ===== Movement =====
+  function movePlayer(){ player.prevY=player.y; player.wasFalling=player.vy>0; if(INPUT.left)player.vx-=player.accel; if(INPUT.right)player.vx+=player.accel; player.vx*=player.friction; player.vx=clamp(player.vx,-player.maxSpeed,player.maxSpeed); player.vy+=.75; if(player.grounded&&INPUT.jump){player.vy=-player.jumpStrength; player.grounded=false;} sweepX(player); const landed=sweepY(player,true); const lf=player.x+4,rf=player.x+player.w-4; if(player.y+player.h>=GROUND_Y&&(hasGroundX(lf)||hasGroundX(rf))){player.y=GROUND_Y-player.h; player.vy=0; player.grounded=true;} else player.grounded=landed; player.x=clamp(player.x,0,level.length-player.w); for(let i=coinsF.length-1;i>=0;i--){const c=coinsF[i]; if(AABB({x:player.x,y:player.y,w:player.w,h:player.h},{x:c.x-c.r,y:c.y-c.r,w:c.r*2,h:c.r*2})){coins++; pops.push({x:c.x,y:c.y-10,life:36}); coinsF.splice(i,1);} } if(player.y>H+10) gameOver('You fell into a pit.'); }
+  function moveWalker(m){ if(m.dead)return; const nx=m.x+m.vx; if(m.vx>0){const f=nx+m.w-2; if(!hasGroundX(f))m.vx=-Math.abs(m.vx);} else if(m.vx<0){const f=nx+2; if(!hasGroundX(f))m.vx=Math.abs(m.vx);} m.x+=m.vx; for(const s of platforms){ if(!AABB({x:m.x,y:m.y,w:m.w,h:m.h},s))continue; if(m.vx>0){m.x=s.x-m.w; m.vx*=-1;} else {m.x=s.x+s.w; m.vx*=-1;} } if(m.x<m.rangeL){m.x=m.rangeL;m.vx=Math.abs(m.vx);} if(m.x>m.rangeR){m.x=m.rangeR;m.vx=-Math.abs(m.vx);} }
+  const moveMushroom=m=>moveWalker(m), moveTurtle=m=>moveWalker(m);
+  function updateVisuals(){ for(const m of mushrooms){ if(m.dead)m.flatten=Math.min(1,(m.flatten||0)+.2); else m.walkT=(m.walkT||0)+.12+Math.abs(m.vx||0)*.03; } for(const t of turtles){ if(t.dead)t.flatten=Math.min(1,(t.flatten||0)+.2); else t.walkT=(t.walkT||0)+.12+Math.abs(t.vx||0)*.03; } if(Math.abs(player.vx)>.05) player.walkT=(player.walkT||0)+.32+Math.abs(player.vx)*.08; for(const s of platforms){ if(s.type==='q'&&s.bouncing){ s.by+=s.bvy; s.bvy+=.35; if(s.by>=0){s.by=0; s.bvy=0; s.bouncing=false;} } } for(let i=pops.length-1;i>=0;i--){const p=pops[i]; p.y-=1; p.life--; if(p.life<=0)pops.splice(i,1);} for(const c of coinsF){ c.spin=(c.spin||0)+.12; } }
+
+  // ===== Drawing =====
+  function drawBackground(){ // clouds
+    X.save(); for(const c of clouds){ const cx=Math.floor(c.x-cameraX*c.k); if(cx+c.w<-60||cx-60>W)continue; const cy=c.y; X.fillStyle='rgba(255,255,255,.95)'; X.beginPath(); X.ellipse(cx,cy,c.w*.35,c.h*.6,0,0,Math.PI*2); X.fill(); X.beginPath(); X.ellipse(cx+c.w*.25,cy+2,c.w*.32,c.h*.5,0,0,Math.PI*2); X.fill(); X.beginPath(); X.ellipse(cx-c.w*.25,cy+4,c.w*.28,c.h*.55,0,0,Math.PI*2); X.fill(); } X.restore();
+    // hills
+    X.save(); for(const h of hills){ const cx=Math.floor(h.x-cameraX*h.k), base=GROUND_Y, L=cx-h.w/2, R=cx+h.w/2, ax=cx, ay=base-h.h; if(R<-60||L>W+60)continue; const g=X.createLinearGradient(0,ay,0,base); g.addColorStop(0,`hsl(120,32%,${48+h.t*.2}%)`); g.addColorStop(1,`hsl(120,38%,${36+h.t*.2}%)`); X.fillStyle=g; X.beginPath(); X.moveTo(L,base); X.lineTo(ax-h.round,ay+h.round*.6); X.quadraticCurveTo(ax,ay-h.round*.4,ax+h.round,ay+h.round*.6); X.lineTo(R,base); X.closePath(); X.fill(); X.strokeStyle='rgba(0,0,0,.75)'; X.lineWidth=2; X.stroke(); } X.restore();
+    // trees
+    X.save(); for(let i=0;i<trees.length;i++){ const t=trees[i], tx=Math.floor(t.x-cameraX*t.k); if(tx<-80||tx>W+80)continue; const base=GROUND_Y; X.fillStyle='#7a4e2a'; X.fillRect(tx-t.tw/2,base-t.h,t.tw,t.h); const rT=Math.max(12,Math.floor(t.h*.32)), rM=Math.max(10,Math.floor(t.h*.28)), cT=base-t.h-rT+10, cM=base-Math.floor(t.h*.62), col=`hsl(128,40%,${34+(i%5)*3}%)`; X.fillStyle=col; X.strokeStyle='rgba(0,0,0,.6)'; X.lineWidth=2; X.beginPath(); X.arc(tx-rM*.9,cM+4,rM,0,Math.PI*2); X.fill(); X.stroke(); X.beginPath(); X.arc(tx+rM*.9,cM+4,rM,0,Math.PI*2); X.fill(); X.stroke(); X.beginPath(); X.arc(tx,cT,rT,0,Math.PI*2); X.fill(); X.stroke(); } X.restore();
+    // wooden ground (skip pits)
+    function seg(x0,x1){ if(x1<=x0)return; const sx=Math.floor(x0-cameraX), sw=Math.ceil(x1-x0), cap=14; X.fillStyle='#8f684a'; X.fillRect(sx,GROUND_Y,sw,GROUND_H); X.fillStyle='#a77753'; X.fillRect(sx,GROUND_Y,sw,cap); X.fillStyle='rgba(0,0,0,.18)'; X.fillRect(sx,GROUND_Y+cap,sw,2); X.fillStyle='rgba(255,255,255,.12)'; X.fillRect(sx,GROUND_Y+2,sw,2); const spacing=32, first=Math.floor(x0/spacing)*spacing; X.fillStyle='rgba(0,0,0,.12)'; for(let wx=first;wx<x1;wx+=spacing){const lx=Math.floor(wx-cameraX); X.fillRect(lx,GROUND_Y+cap+2,2,GROUND_H-cap-4);} X.strokeStyle='rgba(0,0,0,.08)'; X.lineWidth=1; for(let y=GROUND_Y+cap+6;y<GROUND_Y+GROUND_H-6;y+=12){ X.beginPath(); let firstP=true; for(let px=0;px<=sw;px+=12){ const wx=x0+px, wob=Math.sin(wx*.02+y*.03)*2, yy=y+wob, sxp=sx+px; if(firstP){X.moveTo(sxp,yy); firstP=false;} else X.lineTo(sxp,yy);} X.stroke(); } }
+    const L=cameraX,Rv=cameraX+W; let st=L; for(const p of pits){ const pl=Math.max(p.x,L), pr=Math.min(p.x+p.w,Rv); if(pl<pr){ if(st<pl)seg(st,pl); st=pr; } } if(st<Rv)seg(st,Rv);
+  }
+
+  // Player & actors drawing
+  function drawPlayer(p){ const {x,y,w,h}=p, sx=x-cameraX, moving=Math.abs(p.vx)>.05&&state==='playing', sw=moving?Math.sin(p.walkT||0):0, bob=moving?Math.sin((p.walkT||0)*2)*2:0; const baseL=18, amp=9, lh=Math.max(10,Math.floor(baseL+amp*sw)), rh=Math.max(10,Math.floor(baseL-amp*sw)), fo=Math.floor(4*sw); X.fillStyle='#1e59ff'; X.fillRect(sx+3+fo,y+h-lh,8,lh); X.fillRect(sx+w-11-fo,y+h-rh,8,rh); const yT=y+bob; X.fillStyle='#e73b3b'; X.fillRect(sx+3,yT+10,w-6,18); X.fillStyle='#1e59ff'; const sW=3,sBot=y+28,sTop=yT+2; X.fillRect(sx+8,sTop,sW,sBot-sTop); X.fillRect(sx+w-8-sW,sTop,sW,sBot-sTop); X.fillStyle='#f1c27d'; X.fillRect(sx+6,yT,w-12,12); X.fillStyle='#1fa449'; X.fillRect(sx+2,yT-4,w-4,8); X.beginPath(); X.arc(sx+w-4,yT,6,Math.PI,0); X.fill(); X.fillStyle='#222'; X.fillRect(sx+w-12,yT+3,2,2); }
+  function drawCrate(pl){ const x=pl.x-cameraX,y=pl.y,s=40; X.fillStyle='#b57a41'; X.fillRect(x,y,s,s); X.fillStyle='rgba(255,255,255,.2)'; X.fillRect(x,y,s,3); X.fillStyle='rgba(0,0,0,.15)'; X.fillRect(x,y+s-3,s,3); X.fillStyle='rgba(0,0,0,.25)'; for(let i=1;i<4;i++) X.fillRect(x+i*10,y,2,s); X.beginPath(); X.strokeStyle='rgba(0,0,0,.35)'; X.lineWidth=2; X.moveTo(x+5,y+5); X.lineTo(x+35,y+35); X.moveTo(x+35,y+5); X.lineTo(x+5,y+35); X.stroke(); X.fillStyle='rgba(0,0,0,.12)'; X.fillRect(x,y,40,12); }
+  function drawQ(pl){ const x=pl.x-cameraX,y=pl.y+(pl.by||0),s=40; const face=pl.spent?'#c9c9c9':'#f0c22e', edge=pl.spent?'#9b9b9b':'#d6a61f'; X.fillStyle=face; X.fillRect(x,y,s,s); X.fillStyle='rgba(255,255,255,.24)'; X.fillRect(x,y,s,3); X.fillStyle='rgba(0,0,0,.15)'; X.fillRect(x,y+s-3,s,3); X.strokeStyle=edge; X.lineWidth=3; X.strokeRect(x+2,y+2,s-4,s-4); X.fillStyle=pl.spent?'#8e8e8e':'#4b3b05'; X.fillRect(x+s/2-3,y+8,6,18); X.fillRect(x+s/2-3,y+30,6,6); }
+  const drawPlatform=pl=>pl.type==='q'?drawQ(pl):drawCrate(pl);
+  function drawCoin(c){ const sx=c.x-cameraX,sy=c.y,r=c.r; X.save(); X.translate(sx,sy); X.translate(0,Math.sin(c.spin||0)*1.5); X.fillStyle='#ffd34d'; X.beginPath(); X.arc(0,0,r,0,Math.PI*2); X.fill(); X.strokeStyle='#e0b43a'; X.lineWidth=2; X.beginPath(); X.arc(0,0,r*.72,0,Math.PI*2); X.stroke(); X.fillStyle='rgba(255,255,255,.55)'; X.beginPath(); X.ellipse(-r*.25,-r*.3,r*.45,r*.25,-.4,0,Math.PI*2); X.fill(); X.restore(); }
+  function drawMushroom(m){ const x=m.x-cameraX,y=m.y,w=m.w,h=m.h,dead=m.dead,flat=dead?(m.flatten||0):0; const STW=.45,STH=dead?(0.2*(1-flat)+0.08*flat):.48,SCALE=dead?(1.22*(1-flat)+1.35*flat):1.22; const stemW=Math.max(10,Math.floor(w*STW)), stemH=Math.floor(h*STH), capH=Math.max(6,h-stemH), capW=Math.floor(w*SCALE), capX=x-Math.floor((capW-w)/2), stemX=x+(w-stemW)/2; X.fillStyle='#f3e2c0'; if(!dead) X.fillRect(stemX,y+capH,stemW,stemH); else X.fillRect(stemX,y+capH,stemW,Math.max(2,Math.floor(stemH*.3))); X.fillStyle=dead?'#a12a25':'#c8342d'; X.beginPath(); X.moveTo(capX,y+capH); X.quadraticCurveTo(capX+capW/2,y-capH*.5*(1-flat)+flat*(capH*.45),capX+capW,y+capH); X.closePath(); X.fill(); if(!dead){ const er=Math.max(3,Math.floor(capH*.22)), eY=y+Math.max(6,Math.floor(capH*.42)), eL=capX+Math.floor(capW*.4), eR=capX+Math.floor(capW*.6); X.fillStyle='#fff'; X.beginPath(); X.arc(eL,eY,er,0,Math.PI*2); X.fill(); X.beginPath(); X.arc(eR,eY,er,0,Math.PI*2); X.fill(); X.fillStyle='#2b2b2b'; X.beginPath(); X.arc(eL,eY,Math.max(2,Math.floor(er*.45)),0,Math.PI*2); X.fill(); X.beginPath(); X.arc(eR,eY,Math.max(2,Math.floor(er*.45)),0,Math.PI*2); X.fill(); } const ph=Math.sin(m.walkT||0), bw=8, amp=3, fH=3; const lw=Math.max(4,Math.floor(bw+(dead?0:amp*ph))), rw=Math.max(4,Math.floor(bw-(dead?0:amp*ph))), fy=y+h-fH; X.fillStyle='#8a5b3d'; X.fillRect(x+4,fy,lw,fH); X.fillRect(x+w-4-rw,fy,rw,fH); }
+  function drawTurtle(m){ const x=m.x-cameraX,y=m.y,w=m.w,h=m.h,dead=m.dead,flat=dead?(m.flatten||0):0, face=(m.vx===0?1:(m.vx>0?1:-1)); const step=Math.sin(m.walkT||0)*2*(dead?0:1), legH=dead?2:4, legY=y+h-legH; X.fillStyle='#8a5b3d'; const lw=8+Math.floor(step), rw=8-Math.floor(step), frontX=face>0?(x+w-12):(x+4), backX=face>0?(x+4):(x+w-12), mid=6; X.fillRect(backX,legY,lw,legH); X.fillRect(backX+mid,legY,6,legH); X.fillRect(frontX-mid,legY,6,legH); X.fillRect(frontX,legY,rw,legH); const underH=dead?2:5, shellBase=legY-1-underH, shellH=Math.max(6,Math.floor(h*(dead?(0.32+0.10*flat):0.42))), shellW=Math.floor(w*(dead?(1.25+0.15*flat):1.10)), shellX=x+Math.floor((w-shellW)/2); X.fillStyle='#c8aa78'; X.fillRect(x+6,shellBase,w-12,underH); const apex=shellBase-shellH; X.fillStyle=dead?'#2c6c2c':'#3aa63a'; X.beginPath(); X.moveTo(shellX,shellBase); X.quadraticCurveTo(shellX+shellW/2,apex,shellX+shellW,shellBase); X.closePath(); X.fill(); if(!dead){ X.strokeStyle='rgba(0,0,0,.25)'; X.lineWidth=1; X.beginPath(); const l1=shellBase-shellH*.35,l2=shellBase-shellH*.6; X.moveTo(shellX+4,l1); X.quadraticCurveTo(shellX+shellW/2,l1-4,shellX+shellW-4,l1); X.moveTo(shellX+8,l2); X.quadraticCurveTo(shellX+shellW/2,l2-4,shellX+shellW-8,l2); X.stroke(); } const neck=Math.max(3,Math.floor(w*.16*(1-flat))), headR=Math.max(3,Math.floor(shellH*.28*(1-flat)+3)), headCx=face>0?(shellX+shellW+neck):(shellX-neck), headCy=apex+Math.floor(shellH*.45); X.fillStyle='#6fbf6f'; if(!dead) X.fillRect(face>0?(shellX+shellW):(shellX-neck),headCy-3,neck,6); else X.fillRect(face>0?(shellX+shellW):(shellX-2),headCy-2,Math.max(2,Math.floor(neck*.3)),4); X.beginPath(); X.arc(headCx,headCy,headR,0,Math.PI*2); X.fill(); if(!dead){ X.fillStyle='#fff'; const ex=headCx+(face>0?-headR*.2:headR*.2), ey=headCy-headR*.1; X.beginPath(); X.arc(ex,ey,Math.max(1.5,headR*.35),0,Math.PI*2); X.fill(); X.fillStyle='#2b2b2b'; X.beginPath(); X.arc(ex,ey,Math.max(1,headR*.18),0,Math.PI*2); X.fill(); } X.fillStyle='#3aa63a'; const tx=face>0?(shellX-4):(shellX+shellW+4); X.beginPath(); if(face>0){X.moveTo(tx,shellBase-6);X.lineTo(tx-6,shellBase-4);X.lineTo(tx,shellBase-2);} else {X.moveTo(tx,shellBase-6);X.lineTo(tx+6,shellBase-4);X.lineTo(tx,shellBase-2);} X.closePath(); X.fill(); }
+  function drawStar(st){ const cx=st.x-cameraX,cy=st.y,r=st.r; X.save(); X.translate(cx,cy); X.fillStyle='#f5c400'; X.beginPath(); for(let i=0;i<10;i++){const a=i*Math.PI/5-Math.PI/2,rad=i%2===0?r:r*.45,px=Math.cos(a)*rad,py=Math.sin(a)*rad; if(i)X.lineTo(px,py); else X.moveTo(px,py);} X.closePath(); X.fill(); X.globalAlpha=.25; X.beginPath(); X.arc(0,0,r*1.8,0,Math.PI*2); X.fill(); X.restore(); }
+  function drawPops(){ X.save(); for(const p of pops){ const a=Math.max(0,p.life/36); X.globalAlpha=a; X.fillStyle='#fff'; X.font='bold 18px system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial'; X.textAlign='center'; X.textBaseline='middle'; X.fillText('+1',p.x-cameraX,p.y); } X.restore(); }
+  function drawHUD(){ // progress & coins inside canvas
+    const pct=Math.floor(clamp(player.x/level.star.x*100,0,100)); X.fillStyle='rgba(255,255,255,.85)'; X.fillRect(16,12,200,26); X.fillStyle='#0b2b40'; X.font='bold 14px system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial'; X.textBaseline='middle'; X.fillText(`Progress ${pct}%`,24,25);
+    // coin icon + count
+    const x=W-130,y=18,r=8; X.save(); X.translate(x,y); X.fillStyle='#ffd34d'; X.beginPath(); X.arc(0,0,r,0,Math.PI*2); X.fill(); X.strokeStyle='#e0b43a'; X.lineWidth=2; X.beginPath(); X.arc(0,0,r*.72,0,Math.PI*2); X.stroke(); X.fillStyle='rgba(255,255,255,.55)'; X.beginPath(); X.ellipse(-r*.25,-r*.3,r*.45,r*.25,-.4,0,Math.PI*2); X.fill(); X.restore(); X.fillStyle='#0b2b40'; X.font='bold 16px system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial'; X.fillText(`x ${coins}`,W-112,22);
+  }
+
+  // ===== Collisions & Loop =====
+  function update(){ if(state!=='playing')return; movePlayer(); for(const m of mushrooms) moveMushroom(m); for(const t of turtles) moveTurtle(t); updateVisuals();
+    for(const m of mushrooms){ if(AABB({x:player.x,y:player.y,w:player.w,h:player.h},{x:m.x,y:m.y,w:m.w,h:m.h})){ if(!m.dead&&(player.vy>0||player.wasFalling)&&player.y+player.h<=m.y+Math.min(12,m.h*.35)){ m.dead=true;m.vx=0;m.flatten=0; player.vy=-player.jumpStrength*.55; player.grounded=false; } else if(!m.dead){ gameOver('You touched a mushroom.'); return; } } }
+    for(const t of turtles){ if(AABB({x:player.x,y:player.y,w:player.w,h:player.h},{x:t.x,y:t.y,w:t.w,h:t.h})){ if(!t.dead&&(player.vy>0||player.wasFalling)&&player.y+player.h<=t.y+Math.min(12,t.h*.35)){ t.dead=true;t.vx=0;t.flatten=0; player.vy=-player.jumpStrength*.55; player.grounded=false; } else if(!t.dead){ gameOver('You touched a turtle.'); return; } } }
+    if(AABB({x:player.x,y:player.y,w:player.w,h:player.h},{x:level.star.x-level.star.r,y:level.star.y-level.star.r,w:level.star.r*2,h:level.star.r*2})) win(); cameraX=clamp(player.x-W*.45,0,level.length-W);
+  }
+  function gameOver(msg){ state='gameover'; overlay.innerHTML=`<div class="card"><div style="font-size:26px;margin-bottom:6px">Game Over</div><div style="margin-bottom:8px">${msg||'You lost.'}</div><div>Press <span class=kbd>R</span> or <span class=kbd>Space</span> to try again.</div></div>`; overlay.classList.remove('hide'); }
+  function win(){ state='win'; overlay.innerHTML=`<div class="card"><div style="font-size:26px;margin-bottom:6px">Level Complete!</div><div style="margin-bottom:8px">Nice! You reached the yellow star.</div><div>Coins collected: <strong>${coins}</strong></div><div style="margin-top:6px">Press <span class=kbd>R</span> or <span class=kbd>Space</span> to play again.</div></div>`; overlay.classList.remove('hide'); }
+  function render(){ X.clearRect(0,0,W,H); drawBackground(); for(const pl of platforms){ const sx=pl.x-cameraX; if(sx>-200&&sx<W+200) drawPlatform(pl);} for(const c of coinsF){ const sx=c.x-cameraX; if(sx>-40&&sx<W+40) drawCoin(c);} for(const m of mushrooms){ const sx=m.x-cameraX; if(sx>-200&&sx<W+200) drawMushroom(m);} for(const t of turtles){ const sx=t.x-cameraX; if(sx>-200&&sx<W+200) drawTurtle(t);} drawPops(); drawStar(level.star); drawPlayer(player); drawHUD(); const re=level.length-cameraX; if(re>0&&re<W){ X.fillStyle='rgba(0,0,0,.15)'; X.fillRect(Math.floor(re),0,2,GROUND_Y); } }
+
+  // ===== Loop =====
+  let last=performance.now(), acc=0, STEP=1000/60; function loop(now){ const dt=now-last; last=now; acc+=dt; if(state==='ready'||state==='paused'){ render(); return requestAnimationFrame(loop);} while(acc>=STEP){ update(); acc-=STEP; } render(); requestAnimationFrame(loop); }
+
+  // ===== Init & Self-tests =====
+  function init(){ genLevel(); render(); }
+  function selfTests(){ const T=(n,c)=>console[c?'log':'error'](c?'[TEST PASS]':'[TEST FAIL]',n); T('star x',level.star.x>0&&level.star.x<level.length); T('star y',level.star.y>=40&&level.star.y<=GROUND_Y-40); T('platforms>0',platforms.length>0); let ov=0; for(let i=0;i<platforms.length;i++) for(let j=i+1;j<platforms.length;j++) if(AABB(platforms[i],platforms[j])) ov++; T('no overlap',ov===0); T('no ground q',!platforms.some(p=>p.type==='q'&&p.y===GROUND_Y-40)); T('pits width',pits.every(p=>p.w>=MIN_PIT&&p.w<=MAX_PIT)); let bad=0; for(const m of mushrooms){ for(const o of occ){ if(AABB({x:m.x,y:m.y,w:m.w,h:m.h},o)){bad++;break;} } } T('mushrooms free',bad===0); let badT=0; for(const m of turtles){ for(const o of occ){ if(AABB({x:m.x,y:m.y,w:m.w,h:m.h},o)){badT++;break;} } } T('turtles free',badT===0); }
+
+  // Go!
+  init(); selfTests(); requestAnimationFrame(loop);
+})();
+</script>
+          if(!hasGroundAtX(l)||!hasGroundAtX(rt)||!hasGroundAtX(md)) return false;
+        }
+      }
+      return true;
+    }
+    function tryPlaceRects(rects,baseX){
+      let dx=0, tries=0;
+      while(tries++<40){
+        const s=rects.map(r=>({...r,x:r.x+baseX+dx}));
+        if(canPlaceRects(s)) return s;
+        dx+=14;
+      }
+      return null;
+    }
+    function placeCrateRow(count,baseX,yTop,allowSpecial){
+      const s=40;
+      const rects=Array.from({length:count},(_,i)=>({x:i*s,y:yTop,w:s,h:s}));
+      const placed=tryPlaceRects(rects,baseX);
+      if(!placed) return null;
+      if(allowSpecial){
+        if(count===3){
+          const idx=randint(0,2);
+          for(let i=0;i<placed.length;i++){ const r=placed[i]; if(i===idx) addQBlock(r.x,r.y+r.h); else addCrate(r.x,r.y+r.h); }
+        }else if(count===1){
+          const r=placed[0]; if(Math.random()<.45) addQBlock(r.x,r.y+r.h); else addCrate(r.x,r.y+r.h);
+        }else{
+          for(const r of placed) addCrate(r.x,r.y+r.h);
+        }
+      }else{
+        for(const r of placed) addCrate(r.x,r.y+r.h);
+      }
+      spawnCoinsForRects(placed, yTop===GROUND_Y-40);
+      const right=Math.max(...placed.map(r=>r.x+r.w));
+      return {nextX:right,yTop,rects:placed};
+    }
+    function placeStepsPyramid(baseX){
+      const s=40, g=GROUND_Y-s;
+      const rects=[
+        {x:0,y:g,w:s,h:s},{x:1*s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},
+        {x:.5*s,y:g-s,w:s,h:s},{x:1.5*s,y:g-s,w:s,h:s},
+        {x:1*s,y:g-2*s,w:s,h:s}
+      ];
+      const placed=tryPlaceRects(rects,baseX); if(!placed) return null;
+      for(const r of placed) addCrate(r.x,r.y+r.h);
+      spawnCoinsForRects(placed,true);
+      const right=Math.max(...placed.map(r=>r.x+r.w));
+      const topY=Math.min(...placed.map(r=>r.y));
+      return {nextX:right,topY,rects:placed};
+    }
+    function placeStepsAligned(baseX,align){
+      const s=40, g=GROUND_Y-s; let rects;
+      if(align==='right') rects=[
+        {x:0,y:g,w:s,h:s},{x:1*s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},
+        {x:1*s,y:g-s,w:s,h:s},{x:2*s,y:g-s,w:s,h:s},
+        {x:2*s,y:g-2*s,w:s,h:s}
+      ]; else rects=[
+        {x:0,y:g,w:s,h:s},{x:1*s,y:g,w:s,h:s},{x:2*s,y:g,w:s,h:s},
+        {x:0,y:g-s,w:s,h:s},{x:1*s,y:g-s,w:s,h:s},
+        {x:0,y:g-2*s,w:s,h:s}
+      ];
+      const placed=tryPlaceRects(rects,baseX); if(!placed) return null;
+      for(const r of placed) addCrate(r.x,r.y+r.h);
+      spawnCoinsForRects(placed,true);
+      const right=Math.max(...placed.map(r=>r.x+r.w));
+      const topY=Math.min(...placed.map(r=>r.y));
+      return {nextX:right,topY,rects:placed};
+    }
+
+    // Pits, Clouds, Hills, Trees
+    function generatePits(){
+      pits.length=0; let x=600; const startSafe=380, endSafe=420;
+      while(x<level.length-endSafe-MIN_PIT){
+        if(Math.random()<.25){
+          const w=randint(MIN_PIT,MAX_PIT);
+          if(x>startSafe && x+w<level.length-endSafe){ pits.push({x,w}); x+=w+randint(240,420); continue; }
+        }
+        x+=randint(180,320);
+      }
+      pits.sort((a,b)=>a.x-b.x);
+    }
+    function generateClouds(){
+      clouds.length=0; let x=-200;
+      while(x<level.length+400){
+        const y=randint(30,170), w=randint(60,140), h=randint(20,40), k=rand(.15,.35);
+        clouds.push({x,y,w,h,k});
+        x += randint(280,520);
+      }
+    }
+    function generateHills(){
+      hills.length=0; let x=-260;
+      while(x<level.length+520){
+        const w=randint(140,260);
+        const h=randint(70,150);
+        const k=rand(.35,.6);
+        const round=randint(12,24);
+        const tint=randint(0,20);
+        hills.push({x:x+randint(-40,40), w, h, k, round, tint});
+        x += randint(380,720);
+      }
+    }
+    function generateTrees(){
+      trees.length=0; let x=-120;
+      while(x<level.length+360){
+        const h=randint(42,76);
+        const k=rand(.55,.8);
+        const tw=randint(8,12);
+        trees.push({x:x+randint(-20,20), h, k, tw});
+        x += randint(260,420);
+      }
+    }
+
+    // Enemies
+    function addMushroom(preferredX){
+      const sizeH=randint(player.h-2,player.h+2), w=Math.floor(sizeH*.85), h=sizeH, y=GROUND_Y-h;
+      function isFree(r){
+        if(r.x<0||r.x+r.w>level.length) return false;
+        if(!hasGroundAtX(r.x+2)||!hasGroundAtX(r.x+r.w-2)) return false;
+        for(const o of occupiedRects){ if(R(r,o)) return false; }
+        return true;
+      }
+      let x=clamp(preferredX,0,level.length-w), rect={x,y,w,h};
+      if(!isFree(rect)){
+        const step=20; let off=0, found=false, tries=0;
+        while(tries++<300){
+          off+=step;
+          const L={x:x-off,y,w,h}; if(L.x>=0&&isFree(L)){ rect=L; found=true; break; }
+          const Rr={x:x+off,y,w,h}; if(Rr.x<=level.length-w&&isFree(Rr)){ rect=Rr; found=true; break; }
+        }
+        if(!found) return;
+      }
+      const range=randint(40,90), dir=Math.random()<.5?-1:1, vx=dir*rand(.4,.9), walkT=rand(0,Math.PI*2);
+      mushrooms.push({x:rect.x,y:rect.y,w,h,vx,dir,rangeL:rect.x-range,rangeR:rect.x+range,walkT,dead:false,flatten:0});
+    }
+    function addTurtle(preferredX){
+      const sizeH=randint(player.h-2,player.h+2), w=Math.floor(sizeH*.9), h=sizeH, y=GROUND_Y-h;
+      function isFree(r){
+        if(r.x<0||r.x+r.w>level.length) return false;
+        if(!hasGroundAtX(r.x+2)||!hasGroundAtX(r.x+r.w-2)) return false;
+        for(const o of occupiedRects){ if(R(r,o)) return false; }
+        return true;
+      }
+      let x=clamp(preferredX,0,level.length-w), rect={x,y,w,h};
+      if(!isFree(rect)){
+        const step=20; let off=0, found=false, tries=0;
+        while(tries++<300){
+          off+=step;
+          const L={x:x-off,y,w,h}; if(L.x>=0&&isFree(L)){ rect=L; found=true; break; }
+          const Rr={x:x+off,y,w,h}; if(Rr.x<=level.length-w&&isFree(Rr)){ rect=Rr; found=true; break; }
+        }
+        if(!found) return;
+      }
+      const range=randint(40,90), dir=Math.random()<.5?-1:1, vx=dir*rand(.35,.85), walkT=rand(0,Math.PI*2);
+      turtles.push({x:rect.x,y:rect.y,w,h,vx,dir,rangeL:rect.x-range,rangeR:rect.x+range,walkT,dead:false,flatten:0});
+    }
+
+    // Level generation
+    function generateLevel(){
+      platforms.length=0; mushrooms.length=0; turtles.length=0; occupiedRects.length=0; pits.length=0; looseCoins.length=0; clouds.length=0; hills.length=0; trees.length=0;
+      generatePits();
+      generateClouds();
+      generateHills();
+      generateTrees();
+      const startRow=placeCrateRow(3,160,GROUND_Y-40,false);
+      if(startRow && Math.random()<.5) addMushroom(startRow.nextX+60);
+      if(startRow && Math.random()<.35) addTurtle(startRow.nextX+120);
+      let cursor=(startRow?startRow.nextX:260)+140;
+      let nextStepX=cursor+randint(600,900);
+      let stepCount=0, floatingTriples=0, floatingSingles=0;
+      while(cursor<level.length-420){
+        if(cursor>=nextStepX){
+          const which=Math.random();
+          const placed = (which<.34)?placeStepsPyramid(cursor): (which<.67?placeStepsAligned(cursor,'left'):placeStepsAligned(cursor,'right'));
+          if(placed){
+            cursor = placed.nextX + randint(120,220);
+            stepCount++;
+            if(Math.random()<.6) addMushroom(cursor - randint(160,220));
+            if(Math.random()<.45) addTurtle(cursor - randint(120,200));
+            nextStepX += randint(700,1100);
+            continue;
+          } else {
+            nextStepX += 200;
+          }
+        }
+        const roll=Math.random();
+        if(roll<.55){ // triples (favor floating)
+          const ground = Math.random()<.30;
+          const yTop = ground? (GROUND_Y-40) : clamp(randint(GROUND_Y-220, GROUND_Y-140), 0, GROUND_Y-40);
+          const placed = placeCrateRow(3, cursor, yTop, !ground);
+          if(placed){
+            cursor = placed.nextX + randint(140,240);
+            if(!ground) floatingTriples++;
+            if(ground && Math.random()<.5) addMushroom(placed.nextX - randint(120,180));
+            if(ground && Math.random()<.35) addTurtle(placed.nextX - randint(100,160));
+            continue;
+          }
+        }
+        { // singles (slightly favor floating)
+          const ground = Math.random()<.45;
+          const yTop = ground? (GROUND_Y-40) : clamp(randint(GROUND_Y-220, GROUND_Y-160), 0, GROUND_Y-40);
+          const placed = placeCrateRow(1, cursor, yTop, !ground);
+          if(placed){
+            cursor = placed.nextX + randint(120,220);
+            if(!ground) floatingSingles++;
+            if(ground && Math.random()<.4) addMushroom(placed.nextX + randint(20,120));
+            if(ground && Math.random()<.35) addTurtle(placed.nextX + randint(20,120));
+            continue;
+          }
+        }
+        cursor += 160; // fallback spacing
+      }
+      if(stepCount===0){
+        placeStepsAligned(level.length-520, Math.random()<.5?'left':'right') || placeStepsPyramid(level.length-520);
+      }
+      if((floatingTriples+floatingSingles)===0){
+        const yTop = clamp(randint(GROUND_Y-220, GROUND_Y-160), 0, GROUND_Y-40);
+        placeCrateRow(3, Math.max(380, (startRow? startRow.nextX+200: 400)), yTop, true);
+      }
+      const endAlign = Math.random()<.5 ? 'left' : 'right';
+      const endSteps = placeStepsAligned(level.length-420, endAlign) || placeStepsPyramid(level.length-420);
+      const topY = endSteps ? endSteps.topY : (GROUND_Y-40);
+      level.star.x = clamp(level.length-140, 40+level.star.r, level.length-level.star.r);
+      let sy = clamp(topY-22, 40, GROUND_Y-40);
+      const starBB = ()=>({x:level.star.x-level.star.r, y:sy-level.star.r, w:level.star.r*2, h:level.star.r*2});
+      let guard=0; while(guard++<20){ let hit=false; for(const o of occupiedRects){ if(R(starBB(),o)){ hit=true; sy=o.y-level.star.r-2; break; } } if(!hit) break; }
+      level.star.y = clamp(sy, 40, GROUND_Y-40);
+      if(Math.random()<.6) addMushroom(level.star.x-240);
+      if(Math.random()<.5) addTurtle(level.star.x-300);
+    }
+
+    // Physics helpers
+    function sweepResolveX(e){
+      e.x += e.vx; let hit=false;
+      for(let i=0;i<platforms.length;i++){
+        const s=platforms[i];
+        if(!R({x:e.x,y:e.y,w:e.w,h:e.h},s)) continue;
+        if(e.vx>0){ e.x=s.x-e.w; hit=true; }
+        else if(e.vx<0){ e.x=s.x+s.w; hit=true; }
+      }
+      if(hit) e.vx=0;
+    }
+    function sweepResolveY(e,isP=false){
+      e.y += e.vy; let hit=false, land=false;
+      for(let i=0;i<platforms.length;i++){
+        const s=platforms[i];
+        if(!R({x:e.x,y:e.y,w:e.w,h:e.h},s)) continue;
+        if(e.vy>0){ e.y=s.y-e.h; hit=true
